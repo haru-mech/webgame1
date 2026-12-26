@@ -35,6 +35,22 @@ const CONFIG = {
 
   GOAL_RADIUS: 46,
 
+  // Difficulty progression (FEAT-002).
+  LEVEL_INTERVAL: 15, // seconds of play before the level rises
+  SCORE_PER_LEVEL: 8, // scoring this many orbs also advances the level
+  MAX_REPULSORS: 5, // cap so the board stays playable
+
+  // Repulsor obstacle: pushes orbs AWAY (inverse-square with near clamp).
+  REPULSOR_RADIUS: 40,
+  REPULSOR_G: 4_200_000, // repulsion strength (a bit weaker than the well)
+  REPULSOR_MIN_DIST_CLAMP: 50,
+  REPULSOR_MAX_ACCEL: 7000,
+  REPULSOR_RANGE: 260, // beyond this the repulsor is ignored (perf + playability)
+
+  // Goal-pass particle burst.
+  PARTICLE_PER_BURST: 16,
+  PARTICLE_LIFE: 0.7, // seconds
+
   HIGH_SCORE_KEY: "gravityWellsHighScore"
 };
 
@@ -66,10 +82,110 @@ const State = {
     }
   },
 
+  // Difficulty bookkeeping (FEAT-002).
+  elapsed: 0, // seconds played this round
+  levelFromScore: 0, // extra levels earned from score thresholds
+
   reset() {
     this.score = 0;
     this.timeLeft = CONFIG.GAME_DURATION;
     this.level = 1;
+    this.elapsed = 0;
+    this.levelFromScore = 0;
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Audio module (Web Audio API, code-generated SFX)                    */
+/* ------------------------------------------------------------------ */
+/*
+ * All SFX are synthesized with OscillatorNode + GainNode envelopes; no audio
+ * files are used. The AudioContext is created lazily on the first user gesture
+ * (Start click / pointer down) to satisfy browser autoplay policies, and every
+ * call is guarded so the game keeps running when Web Audio is unavailable.
+ */
+const Audio = {
+  ctx: null,
+  master: null,
+  available: false,
+
+  // Create or resume the context. Safe to call on every gesture.
+  resume() {
+    if (!this.ctx) {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) {
+        this.available = false;
+        return;
+      }
+      try {
+        this.ctx = new Ctor();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.35;
+        this.master.connect(this.ctx.destination);
+        this.available = true;
+      } catch (e) {
+        this.ctx = null;
+        this.available = false;
+        return;
+      }
+    }
+    if (this.ctx && this.ctx.state === "suspended") {
+      // Returns a promise in modern browsers; ignore rejection quietly.
+      try {
+        const p = this.ctx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  },
+
+  // Play a single enveloped tone. time offsets are in seconds from "now".
+  tone(freqStart, freqEnd, startAt, duration, type, peak) {
+    if (!this.available || !this.ctx) return;
+    try {
+      const t0 = this.ctx.currentTime + startAt;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type || "sine";
+      osc.frequency.setValueAtTime(freqStart, t0);
+      if (freqEnd && freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(1, freqEnd), t0 + duration);
+      }
+      const vol = peak == null ? 0.6 : peak;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.02);
+    } catch (e) {
+      /* never let audio break the game loop */
+    }
+  },
+
+  goalSound() {
+    // Bright ascending blip when an orb scores.
+    this.tone(660, 1320, 0, 0.18, "triangle", 0.5);
+    this.tone(990, 1600, 0.04, 0.14, "sine", 0.35);
+  },
+
+  wellSound() {
+    // Low hum with a short attack when a gravity well is created.
+    this.tone(140, 90, 0, 0.3, "sawtooth", 0.3);
+  },
+
+  levelUpSound() {
+    // Three ascending tones.
+    this.tone(523, 523, 0, 0.12, "square", 0.3);
+    this.tone(659, 659, 0.1, 0.12, "square", 0.3);
+    this.tone(784, 784, 0.2, 0.18, "square", 0.3);
+  },
+
+  gameOverSound() {
+    // Descending tone.
+    this.tone(440, 110, 0, 0.7, "sawtooth", 0.4);
   }
 };
 
@@ -99,6 +215,13 @@ function resizeCanvas() {
     goal.x = clamp(goal.x, goal.radius, viewW - goal.radius);
     goal.y = clamp(goal.y, goal.radius, viewH - goal.radius);
   }
+  // Keep repulsors on-screen too.
+  for (const rep of repulsors) {
+    rep.x = clamp(rep.x, rep.radius, viewW - rep.radius);
+    rep.y = clamp(rep.y, rep.radius, viewH - rep.radius);
+  }
+
+  regenerateStars();
 }
 
 window.addEventListener("resize", resizeCanvas);
@@ -120,10 +243,13 @@ function updatePointer(clientX, clientY) {
 }
 
 function activateWell() {
+  // Resume audio on a user gesture even if we are not yet playing.
+  Audio.resume();
   if (State.mode !== "playing") return;
   well.active = true;
   well.x = pointer.x;
   well.y = pointer.y;
+  Audio.wellSound();
 }
 
 function deactivateWell() {
@@ -157,6 +283,8 @@ canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 /* ------------------------------------------------------------------ */
 let orbs = [];
 let goal = null;
+let repulsors = [];
+let particles = [];
 
 function randomBetween(min, max) {
   return min + Math.random() * (max - min);
@@ -225,21 +353,142 @@ function spawnEntities() {
     orbs.push(makeOrb());
   }
   goal = makeGoal();
+  repulsors = [];
+  particles = [];
+}
+
+// Pick a goal position that keeps a margin from the edges and (where possible)
+// away from existing repulsors, then (re)place the goal there.
+function moveGoal() {
+  if (!goal) return;
+  const margin = goal.radius + 30;
+  let best = { x: viewW * 0.5, y: viewH * 0.5 };
+  let bestDist = -1;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const cx = randomBetween(margin, viewW - margin);
+    const cy = randomBetween(margin + 50, viewH - margin);
+    let nearest = Infinity;
+    for (const r of repulsors) {
+      const d = Math.hypot(cx - r.x, cy - r.y);
+      if (d < nearest) nearest = d;
+    }
+    // Also keep some distance from the current goal so the move is noticeable.
+    const moveDist = Math.hypot(cx - goal.x, cy - goal.y);
+    const scoreVal = Math.min(nearest, moveDist * 0.6);
+    if (scoreVal > bestDist) {
+      bestDist = scoreVal;
+      best = { x: cx, y: cy };
+    }
+  }
+  goal.x = best.x;
+  goal.y = best.y;
+}
+
+// Spawn a repulsor away from the goal and other repulsors so the field stays
+// fair. Respects the MAX_REPULSORS cap.
+function spawnRepulsor() {
+  if (repulsors.length >= CONFIG.MAX_REPULSORS) return;
+  const margin = CONFIG.REPULSOR_RADIUS + 24;
+  let best = null;
+  let bestDist = -1;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const cx = randomBetween(margin, viewW - margin);
+    const cy = randomBetween(margin + 50, viewH - margin);
+    let nearest = Infinity;
+    if (goal) {
+      nearest = Math.hypot(cx - goal.x, cy - goal.y) - goal.radius;
+    }
+    for (const r of repulsors) {
+      const d = Math.hypot(cx - r.x, cy - r.y);
+      if (d < nearest) nearest = d;
+    }
+    if (nearest > bestDist) {
+      bestDist = nearest;
+      best = { x: cx, y: cy };
+    }
+  }
+  if (!best) return;
+  repulsors.push({
+    x: best.x,
+    y: best.y,
+    radius: CONFIG.REPULSOR_RADIUS,
+    born: performance.now()
+  });
+}
+
+// Emit a short-lived particle burst at (x, y) with the given hue.
+function emitBurst(x, y, hue) {
+  for (let i = 0; i < CONFIG.PARTICLE_PER_BURST; i++) {
+    const angle = (Math.PI * 2 * i) / CONFIG.PARTICLE_PER_BURST + randomBetween(-0.2, 0.2);
+    const speed = randomBetween(60, 220);
+    particles.push({
+      x: x,
+      y: y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: CONFIG.PARTICLE_LIFE,
+      maxLife: CONFIG.PARTICLE_LIFE,
+      radius: randomBetween(2, 4.5),
+      hue: hue
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    // Gentle slow-down.
+    p.vx *= Math.max(0, 1 - 2.2 * dt);
+    p.vy *= Math.max(0, 1 - 2.2 * dt);
+  }
 }
 
 /* ------------------------------------------------------------------ */
 /* Physics update                                                      */
 /* ------------------------------------------------------------------ */
-function update(dt) {
-  if (State.mode !== "playing") return;
+// Difficulty: level is driven by elapsed time and by score thresholds. Each
+// level-up spawns a repulsor (up to the cap), moves the goal, and plays a sound.
+function checkLevelUp() {
+  const fromTime = Math.floor(State.elapsed / CONFIG.LEVEL_INTERVAL);
+  const fromScore = Math.floor(State.score / CONFIG.SCORE_PER_LEVEL);
+  const targetLevel = 1 + fromTime + fromScore;
+  if (targetLevel > State.level) {
+    const gained = targetLevel - State.level;
+    State.level = targetLevel;
+    for (let i = 0; i < gained; i++) {
+      spawnRepulsor();
+    }
+    moveGoal();
+    updateHud();
+    Audio.levelUpSound();
+  }
+}
 
-  // Countdown timer.
+function update(dt) {
+  if (State.mode !== "playing") {
+    // Particles keep animating on the game-over screen until they fade.
+    updateParticles(dt);
+    return;
+  }
+
+  // Countdown timer + elapsed tracking.
   State.timeLeft -= dt;
+  State.elapsed += dt;
   if (State.timeLeft <= 0) {
     State.timeLeft = 0;
     endGame();
     return;
   }
+
+  checkLevelUp();
+  updateParticles(dt);
 
   for (const orb of orbs) {
     // Inverse-square gravity toward the active well.
@@ -257,6 +506,26 @@ function update(dt) {
       // Unit vector toward the well.
       orb.vx += (dx / dist) * accel * dt;
       orb.vy += (dy / dist) * accel * dt;
+    }
+
+    // Repulsor fields: inverse-square force directed AWAY from each center,
+    // with a near-distance clamp so it never diverges and a range cutoff.
+    for (const rep of repulsors) {
+      const rdx = orb.x - rep.x; // pointing away from the repulsor
+      const rdy = orb.y - rep.y;
+      const rDistSq = rdx * rdx + rdy * rdy;
+      const rDist = Math.sqrt(rDistSq) || 0.0001;
+      if (rDist > CONFIG.REPULSOR_RANGE) continue;
+
+      const rClampSq = Math.max(
+        rDistSq,
+        CONFIG.REPULSOR_MIN_DIST_CLAMP * CONFIG.REPULSOR_MIN_DIST_CLAMP
+      );
+      let rAccel = CONFIG.REPULSOR_G / rClampSq;
+      if (rAccel > CONFIG.REPULSOR_MAX_ACCEL) rAccel = CONFIG.REPULSOR_MAX_ACCEL;
+
+      orb.vx += (rdx / rDist) * rAccel * dt;
+      orb.vy += (rdy / rDist) * rAccel * dt;
     }
 
     // Mild drag so orbs eventually settle instead of accumulating energy.
@@ -302,7 +571,10 @@ function update(dt) {
     const gdy = goal.y - orb.y;
     if (gdx * gdx + gdy * gdy <= goal.radius * goal.radius) {
       State.score += 1;
+      Audio.goalSound();
+      emitBurst(goal.x, goal.y, orb.hue);
       updateHud();
+      checkLevelUp();
       resetOrb(orb);
     }
   }
@@ -311,21 +583,120 @@ function update(dt) {
 /* ------------------------------------------------------------------ */
 /* Render                                                              */
 /* ------------------------------------------------------------------ */
-function render() {
-  // Clear with a translucent dark fill for a subtle motion-trail feel.
-  ctx.fillStyle = "rgba(5, 6, 15, 0.35)";
+// Static starfield generated once; recomputed on resize. Stored in CSS-pixel
+// coordinates so it stays crisp regardless of devicePixelRatio.
+let stars = [];
+function regenerateStars() {
+  const count = Math.round((viewW * viewH) / 7000);
+  stars = [];
+  for (let i = 0; i < count; i++) {
+    stars.push({
+      x: Math.random() * viewW,
+      y: Math.random() * viewH,
+      r: randomBetween(0.4, 1.6),
+      base: randomBetween(0.15, 0.6),
+      twinkle: randomBetween(0.3, 1.2),
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+}
+
+function drawBackground(now) {
+  // Base gradient fill fully clears the frame (opaque) so trails are drawn
+  // explicitly by the orb/particle layers rather than via a fading canvas.
+  const grad = ctx.createRadialGradient(
+    viewW * 0.5,
+    viewH * 0.42,
+    0,
+    viewW * 0.5,
+    viewH * 0.42,
+    Math.max(viewW, viewH) * 0.75
+  );
+  grad.addColorStop(0, "#131736");
+  grad.addColorStop(0.6, "#0a0c1e");
+  grad.addColorStop(1, "#04050d");
+  ctx.fillStyle = grad;
   ctx.fillRect(0, 0, viewW, viewH);
+
+  // Subtle twinkling starfield.
+  for (let i = 0; i < stars.length; i++) {
+    const s = stars[i];
+    const a = s.base + 0.35 * Math.sin(now / 1000 * s.twinkle + s.phase);
+    const alpha = a < 0 ? 0 : a > 1 ? 1 : a;
+    ctx.fillStyle = "rgba(200, 220, 255, " + alpha.toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function render() {
+  const now = performance.now();
+
+  drawBackground(now);
+
+  for (const rep of repulsors) {
+    drawRepulsor(rep, now);
+  }
 
   drawGoal();
 
-  // Gravity well indicator while held.
+  // Gravity well indicator with expanding ripple rings while held.
   if (well.active) {
-    drawWell();
+    drawWell(now);
   }
 
   for (const orb of orbs) {
     drawOrb(orb);
   }
+
+  drawParticles();
+}
+
+function drawRepulsor(rep, now) {
+  ctx.save();
+  const pulse = 0.5 + 0.5 * Math.sin((now - rep.born) / 320);
+  const glowR = rep.radius * (1.9 + 0.25 * pulse);
+
+  // Reddish glow field.
+  const grad = ctx.createRadialGradient(rep.x, rep.y, 2, rep.x, rep.y, glowR);
+  grad.addColorStop(0, "rgba(255, 150, 120, 0.55)");
+  grad.addColorStop(0.4, "rgba(255, 80, 70, 0.28)");
+  grad.addColorStop(1, "rgba(200, 40, 50, 0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(rep.x, rep.y, glowR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Pulsing outer ring (expands/contracts) to read as "pushing".
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = "rgba(255, 120, 110, " + (0.5 + 0.4 * pulse).toFixed(3) + ")";
+  ctx.shadowColor = "rgba(255, 90, 80, 0.9)";
+  ctx.shadowBlur = 16;
+  ctx.beginPath();
+  ctx.arc(rep.x, rep.y, rep.radius * (1 + 0.25 * pulse), 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Solid core.
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "rgba(255, 180, 160, 0.95)";
+  ctx.beginPath();
+  ctx.arc(rep.x, rep.y, rep.radius * 0.42, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawParticles() {
+  ctx.save();
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    const alpha = Math.max(0, p.life / p.maxLife);
+    ctx.fillStyle = "hsla(" + p.hue + ", 100%, 75%, " + alpha.toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 function drawGoal() {
@@ -351,7 +722,7 @@ function drawGoal() {
   ctx.restore();
 }
 
-function drawWell() {
+function drawWell(now) {
   ctx.save();
   const grad = ctx.createRadialGradient(well.x, well.y, 2, well.x, well.y, 120);
   grad.addColorStop(0, "rgba(180, 210, 255, 0.55)");
@@ -362,6 +733,21 @@ function drawWell() {
   ctx.arc(well.x, well.y, 120, 0, Math.PI * 2);
   ctx.fill();
 
+  // Expanding ripple rings: three rings cycling outward, fading as they grow.
+  const period = 1100; // ms per ripple cycle
+  const maxR = 110;
+  ctx.lineWidth = 2;
+  for (let k = 0; k < 3; k++) {
+    const phase = ((now / period) + k / 3) % 1;
+    const r = 10 + phase * maxR;
+    const alpha = (1 - phase) * 0.55;
+    ctx.strokeStyle = "rgba(170, 205, 255, " + alpha.toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.arc(well.x, well.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Bright core.
   ctx.strokeStyle = "rgba(200, 220, 255, 0.8)";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -426,6 +812,7 @@ function updateHud() {
 }
 
 function startGame() {
+  Audio.resume(); // first user gesture: unlock/resume audio
   State.reset();
   State.mode = "playing";
   spawnEntities();
@@ -439,6 +826,7 @@ function startGame() {
 function endGame() {
   State.mode = "gameover";
   deactivateWell();
+  Audio.gameOverSound();
   if (State.score > State.highScore) {
     State.highScore = State.score;
     State.saveHighScore();
