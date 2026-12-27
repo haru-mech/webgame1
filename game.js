@@ -192,8 +192,12 @@ const Audio = {
 /* ------------------------------------------------------------------ */
 /* Canvas setup + resize                                               */
 /* ------------------------------------------------------------------ */
-const canvas = document.getElementById("game");
-const ctx = canvas.getContext("2d");
+// Resolved in init() once the DOM is ready. Acquiring the canvas (and its 2D
+// context) at top level would throw if this script ran before the <canvas>
+// was parsed, which stops execution before the Start-button listener is wired
+// and leaves the button dead. init() assigns these after DOMContentLoaded.
+let canvas = null;
+let ctx = null;
 
 // Logical size in CSS pixels (physics operates in this space).
 let viewW = window.innerWidth;
@@ -223,8 +227,6 @@ function resizeCanvas() {
 
   regenerateStars();
 }
-
-window.addEventListener("resize", resizeCanvas);
 
 /* ------------------------------------------------------------------ */
 /* Input (gravity well)                                                */
@@ -256,27 +258,33 @@ function deactivateWell() {
   well.active = false;
 }
 
+// Wire all canvas/window input listeners. Called from init() after the canvas
+// exists, so nothing here can touch a null canvas at top-level load time.
 // Pointer events cover mouse + touch + pen in modern browsers; we also wire
 // mouse events as a fallback for environments without PointerEvent support.
-if (window.PointerEvent) {
-  canvas.addEventListener("pointermove", (e) => updatePointer(e.clientX, e.clientY));
-  canvas.addEventListener("pointerdown", (e) => {
-    updatePointer(e.clientX, e.clientY);
-    activateWell();
-  });
-  window.addEventListener("pointerup", deactivateWell);
-  window.addEventListener("pointercancel", deactivateWell);
-} else {
-  canvas.addEventListener("mousemove", (e) => updatePointer(e.clientX, e.clientY));
-  canvas.addEventListener("mousedown", (e) => {
-    updatePointer(e.clientX, e.clientY);
-    activateWell();
-  });
-  window.addEventListener("mouseup", deactivateWell);
-}
+function setupInput() {
+  window.addEventListener("resize", resizeCanvas);
 
-// Prevent the context menu / default drag from interfering with holding.
-canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  if (window.PointerEvent) {
+    canvas.addEventListener("pointermove", (e) => updatePointer(e.clientX, e.clientY));
+    canvas.addEventListener("pointerdown", (e) => {
+      updatePointer(e.clientX, e.clientY);
+      activateWell();
+    });
+    window.addEventListener("pointerup", deactivateWell);
+    window.addEventListener("pointercancel", deactivateWell);
+  } else {
+    canvas.addEventListener("mousemove", (e) => updatePointer(e.clientX, e.clientY));
+    canvas.addEventListener("mousedown", (e) => {
+      updatePointer(e.clientX, e.clientY);
+      activateWell();
+    });
+    window.addEventListener("mouseup", deactivateWell);
+  }
+
+  // Prevent the context menu / default drag from interfering with holding.
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+}
 
 /* ------------------------------------------------------------------ */
 /* Entities                                                            */
@@ -792,18 +800,23 @@ function drawOrb(orb) {
 /* ------------------------------------------------------------------ */
 /* HUD + DOM transitions                                               */
 /* ------------------------------------------------------------------ */
-const dom = {
-  screenStart: document.getElementById("screen-start"),
-  screenGameover: document.getElementById("screen-gameover"),
-  hud: document.getElementById("hud"),
-  hudScore: document.getElementById("hud-score"),
-  hudTime: document.getElementById("hud-time"),
-  hudLevel: document.getElementById("hud-level"),
-  finalScore: document.getElementById("final-score"),
-  highScore: document.getElementById("high-score"),
-  btnStart: document.getElementById("btn-start"),
-  btnRestart: document.getElementById("btn-restart")
-};
+// Populated by cacheDom() in init(), after the DOM is ready. Looking these up
+// at top-level load time would silently yield null (and later throw inside
+// updateHud/startGame) if the script ran before the overlays were parsed.
+const dom = {};
+
+function cacheDom() {
+  dom.screenStart = document.getElementById("screen-start");
+  dom.screenGameover = document.getElementById("screen-gameover");
+  dom.hud = document.getElementById("hud");
+  dom.hudScore = document.getElementById("hud-score");
+  dom.hudTime = document.getElementById("hud-time");
+  dom.hudLevel = document.getElementById("hud-level");
+  dom.finalScore = document.getElementById("final-score");
+  dom.highScore = document.getElementById("high-score");
+  dom.btnStart = document.getElementById("btn-start");
+  dom.btnRestart = document.getElementById("btn-restart");
+}
 
 function updateHud() {
   dom.hudScore.textContent = String(State.score);
@@ -837,8 +850,10 @@ function endGame() {
   dom.screenGameover.classList.remove("hidden");
 }
 
-dom.btnStart.addEventListener("click", startGame);
-dom.btnRestart.addEventListener("click", startGame);
+function setupButtons() {
+  dom.btnStart.addEventListener("click", startGame);
+  dom.btnRestart.addEventListener("click", startGame);
+}
 
 /* ------------------------------------------------------------------ */
 /* Main loop                                                           */
@@ -867,10 +882,27 @@ function loop(now) {
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
 function init() {
+  // Acquire the canvas and 2D context now that the DOM is guaranteed parsed.
+  canvas = document.getElementById("game");
+  ctx = canvas.getContext("2d");
+
+  cacheDom();
+  setupInput();
+  setupButtons();
+
   State.loadHighScore();
   resizeCanvas();
   spawnEntities(); // so the start screen has something behind it
   requestAnimationFrame(loop);
 }
 
-init();
+// Run init() only once the DOM is ready. With `defer` the document is already
+// parsed by the time this runs, but guarding on readyState makes the game
+// robust even if the script is loaded without defer or moved into <head>:
+// without this guard a too-early run throws on canvas.getContext and the
+// Start button's click listener is never registered (the reported bug).
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}
