@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gravity Wells</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <!-- Start screen -->
+  <section id="screen-start" class="overlay">
+    <h1 class="title">Gravity Wells</h1>
+    <p class="subtitle">漂うオーブを重力で導こう</p>
+    <button id="btn-start" class="btn">スタート</button>
+    <div class="rules">
+      <p>マウスを押し続けると、その位置に重力の井戸が生まれます。</p>
+      <p>重力でオーブを引き寄せ、ゴールのリングを通過させて得点しよう。</p>
+      <p>制限時間は 60 秒。より多くのオーブを通過させてハイスコアを狙え！</p>
+    </div>
+  </section>
+
+  <!-- HUD -->
+  <section id="hud" class="hidden">
+    <span class="hud-item">スコア: <span id="hud-score">0</span></span>
+    <span class="hud-item">残り時間: <span id="hud-time">60</span></span>
+    <span class="hud-item">レベル: <span id="hud-level">1</span></span>
+  </section>
+
+  <!-- Game over screen -->
+  <section id="screen-gameover" class="overlay hidden">
+    <h1 class="title">ゲームオーバー</h1>
+    <p class="result">スコア: <span id="final-score">0</span></p>
+    <p class="result">ハイスコア: <span id="high-score">0</span></p>
+    <button id="btn-restart" class="btn">もう一度</button>
+  </section>
+
+  <script src="game.js" defer></script>
+</body>
+</html>
